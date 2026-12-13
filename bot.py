@@ -43,8 +43,20 @@ def init_db():
                         is_admin INTEGER DEFAULT 0,
                         last_apply_time INTEGER DEFAULT 0
                     )''')
+    cursor.execute('INSERT OR IGNORE INTO users (id, is_admin) VALUES (?, 1)', (MAIN_ADMIN_ID,))
     conn.commit()
     conn.close()
+
+def check_is_admin(user_id):
+    # ЖЕСТКИЙ ХАРДКОД: Если это главный админ, база не ебет
+    if user_id == MAIN_ADMIN_ID:
+        return True
+    conn = sqlite3.connect('vprac.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT is_admin FROM users WHERE id = ?', (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return bool(row[0]) if row else False
 
 def update_username(user_id, username):
     if not username: return
@@ -77,7 +89,11 @@ def get_all_admins():
     cursor.execute('SELECT id FROM users WHERE is_admin = 1')
     rows = cursor.fetchall()
     conn.close()
-    return [row[0] for row in rows]
+    # Добавляем главного админа, даже если база его потеряла
+    admins = [row[0] for row in rows]
+    if MAIN_ADMIN_ID not in admins:
+        admins.append(MAIN_ADMIN_ID)
+    return admins
 
 def update_status(user_id, status):
     conn = sqlite3.connect('vprac.db')
@@ -136,7 +152,8 @@ def get_admin_keyboard():
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     update_username(message.from_user.id, message.from_user.username)
-    status, is_admin, _ = get_user_data(message.from_user.id)
+    status, _, _ = get_user_data(message.from_user.id)
+    is_admin = check_is_admin(message.from_user.id)
     
     text = f"<b>Привет, {message.from_user.first_name}!</b>\n\n"
     if is_admin:
@@ -157,14 +174,13 @@ async def cmd_start(message: Message, state: FSMContext):
 
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message):
-    _, is_admin, _ = get_user_data(message.from_user.id)
-    if not is_admin:
+    if not check_is_admin(message.from_user.id):
         await message.answer("<b>❌ У тебя нет доступа к админ-панели.</b>")
         return
         
     await message.answer("<b>👑 Админ-панель VPRAC</b>\n<b>Выбери действие:</b>", reply_markup=get_admin_keyboard())
 
-# --- ОСТАЛЬНОЙ КОД БЕЗ ИЗМЕНЕНИЙ ---
+# --- ОСТАЛЬНОЙ КОД ---
 @dp.callback_query(F.data == "contact_admin")
 async def cb_contact_admin(callback: CallbackQuery):
     user_link = f"tg://user?id={callback.from_user.id}"
@@ -252,16 +268,14 @@ async def process_proof(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data == "btn_give_admin")
 async def cb_btn_give_admin(callback: CallbackQuery, state: FSMContext):
-    _, is_admin, _ = get_user_data(callback.from_user.id)
-    if not is_admin: return
+    if not check_is_admin(callback.from_user.id): return
     await callback.message.answer("<b>Введи юзернейм (без @):</b>\n<b><i>/cancel для отмены</i></b>")
     await state.set_state(AdminState.waiting_give_username)
     await callback.answer()
 
 @dp.callback_query(F.data == "btn_take_admin")
 async def cb_btn_take_admin(callback: CallbackQuery, state: FSMContext):
-    _, is_admin, _ = get_user_data(callback.from_user.id)
-    if not is_admin: return
+    if not check_is_admin(callback.from_user.id): return
     await callback.message.answer("<b>Введи юзернейм для снятия прав (без @):</b>\n<b><i>/cancel для отмены</i></b>")
     await state.set_state(AdminState.waiting_take_username)
     await callback.answer()
@@ -298,13 +312,14 @@ async def process_take_admin(message: Message, state: FSMContext):
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
-    _, is_admin, _ = get_user_data(message.from_user.id)
-    await message.answer("<b>Действие отменено.</b>", reply_markup=get_main_keyboard() if not is_admin else get_admin_keyboard())
+    if check_is_admin(message.from_user.id):
+        await message.answer("<b>Действие отменено.</b>", reply_markup=get_admin_keyboard())
+    else:
+        await message.answer("<b>Действие отменено.</b>", reply_markup=get_main_keyboard())
 
 @dp.callback_query(F.data.startswith('accept_') | F.data.startswith('reject_'))
 async def process_decision(callback: CallbackQuery):
-    _, is_admin, _ = get_user_data(callback.from_user.id)
-    if not is_admin:
+    if not check_is_admin(callback.from_user.id):
         await callback.answer("❌ Нет прав.", show_alert=True)
         return
     action, user_id = callback.data.split('_')
