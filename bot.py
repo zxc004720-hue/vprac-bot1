@@ -120,6 +120,13 @@ def set_role(user_id, role):
     conn.commit()
     conn.close()
 
+# --- ЛОГИРОВАНИЕ ВЛАДЕЛЬЦУ ---
+async def log_to_owner(action_text):
+    try:
+        await bot.send_message(MAIN_ADMIN_ID, f"<b>🕵️ ЛОГ ДЕЙСТВИЙ:</b>\n\n{action_text}")
+    except Exception:
+        pass # Если владелец заблокировал бота, чтобы не крашило
+
 # --- СОСТОЯНИЯ (FSM) ---
 class UserState(StatesGroup):
     waiting_for_proof = State()
@@ -129,19 +136,12 @@ class AdminState(StatesGroup):
     waiting_make_deputy = State()
 
 # --- КЛАВИАТУРЫ ---
-def get_start_keyboard():
-    # Клавиатура только с одной кнопкой
-    kb = [[KeyboardButton(text="🚀 НАЧАТЬ")]]
-    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
-
 def get_main_menu_keyboard(is_admin=False):
-    # Клавиатура после нажатия НАЧАТЬ
     kb = [
         [KeyboardButton(text="👋 Связь"), KeyboardButton(text="📝 Подача заявки")]
     ]
     if is_admin:
         kb.append([KeyboardButton(text="👑 Админ-панель")])
-        
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True, input_field_placeholder="Выбери действие...")
 
 def get_admin_keyboard(role):
@@ -158,18 +158,10 @@ def get_admin_keyboard(role):
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     update_username(message.from_user.id, message.from_user.username)
-    
-    text = f"<b>Привет, {message.from_user.first_name}!</b>\n\n<b>Добро пожаловать в VPRAC. Нажми «НАЧАТЬ», чтобы продолжить.</b>"
-    # При заходе показываем ТОЛЬКО кнопку НАЧАТЬ
-    await message.answer(text, reply_markup=get_start_keyboard())
-
-@dp.message(F.text == "🚀 НАЧАТЬ")
-async def show_main_menu(message: Message, state: FSMContext):
-    await state.clear()
     status, _, _ = get_user_data(message.from_user.id)
     role = get_role(message.from_user.id)
     
-    text = "<b>👋 Главное меню VPRAC</b>\n\n" + CRITERIA_TEXT + "\n"
+    text = f"<b>Привет, {message.from_user.first_name}!</b>\n\n<b>👋 Главное меню VPRAC</b>\n\n" + CRITERIA_TEXT + "\n"
     
     if status == 'pending':
         text += "<b>⏳ Твоя заявка на рассмотрении. Ожидай.</b>"
@@ -177,8 +169,9 @@ async def show_main_menu(message: Message, state: FSMContext):
         text += "<b>✅ Ты принят в VPRAC!</b>"
     elif status == 'rejected':
         text += "<b>❌ Твоя заявка отклонена. Можешь попробовать снова.</b>"
+    else:
+        text += "<b>Выбери действие на панели ниже.</b>"
 
-    # При нажатии НАЧАТЬ показываем остальные кнопки, убирая НАЧАТЬ
     await message.answer(text, reply_markup=get_main_menu_keyboard(role >= 1))
 
 @dp.message(F.text == "⬅️ В главное меню")
@@ -191,6 +184,7 @@ async def back_to_menu(message: Message, state: FSMContext):
     if status == 'pending': text += "<b>⏳ Твоя заявка на рассмотрении. Ожидай.</b>"
     elif status == 'accepted': text += "<b>✅ Ты принят в VPRAC!</b>"
     elif status == 'rejected': text += "<b>❌ Твоя заявка отклонена.</b>"
+    else: text += "<b>Выбери действие на панели ниже.</b>"
     
     await message.answer(text, reply_markup=get_main_menu_keyboard(role >= 1))
 
@@ -296,15 +290,18 @@ async def process_decision(callback: CallbackQuery):
     action, user_id = callback.data.split('_')
     user_id = int(user_id)
     _, _, target_username = get_user_data(user_id)
+    admin_username = f"@{callback.from_user.username}" if callback.from_user.username else f"ID:{callback.from_user.id}"
     
     if action == 'accept':
         update_status(user_id, 'accepted')
         action_text = "✅ <b>ПРИНЯТА</b>"
         user_text = "<b>🎉 Твоя заявка одобрена!</b>\n<b>Ожидай админа. А пока изучи правила:</b>\nhttps://vpracgta.com/rules"
+        log_text = f"👑 Админ {admin_username} <b>ПРИНЯЛ</b> заявку от @{target_username} (ID: <code>{user_id}</code>)."
     else:
         update_status(user_id, 'rejected')
         action_text = "❌ <b>ОТКЛОНЕНА</b>"
         user_text = "<b>😔 Твоя заявка отклонена.</b>\n<b>Ты сможешь подать новую через минуту.</b>"
+        log_text = f"💀 Админ {admin_username} <b>ОТКЛОНИЛ</b> заявку от @{target_username} (ID: <code>{user_id}</code>)."
     
     if callback.message.photo:
         await callback.message.edit_caption(caption=callback.message.caption + f"\n\n{action_text} <b>(@{callback.from_user.username})</b>")
@@ -314,9 +311,12 @@ async def process_decision(callback: CallbackQuery):
     try: await bot.send_message(user_id, user_text, disable_web_page_preview=True)
     except: pass
     
+    # ЛОГ ВЛАДЕЛЬЦУ
+    await log_to_owner(log_text)
+    
     notify_text = f"<b>📢 Обновление!</b>\n<b>Админ @{callback.from_user.username} {action_text} заявку от @{target_username}</b>"
     for admin_id in get_all_admins_ids():
-        if admin_id != callback.from_user.id:
+        if admin_id != callback.from_user.id and admin_id != MAIN_ADMIN_ID:
             try: await bot.send_message(admin_id, notify_text)
             except: pass
             
@@ -370,9 +370,14 @@ async def cb_revoke_admin(callback: CallbackQuery):
     set_role(target_id, 0)
     try: await callback.message.delete()
     except: pass
+    
     await callback.message.answer(f"<b>✅ Права пользователя (ID: <code>{target_id}</code>) сняты.</b>")
     try: await bot.send_message(target_id, "<b>❌ Твои права сняты.</b>")
     except: pass
+    
+    admin_username = f"@{callback.from_user.username}" if callback.from_user.username else f"ID:{callback.from_user.id}"
+    await log_to_owner(f"💀 Админ {admin_username} <b>СНЯЛ АДМИНКУ</b> с пользователя ID: <code>{target_id}</code>.")
+    
     await callback.answer()
 
 @dp.callback_query(F.data == "cancel_revoke")
@@ -389,6 +394,9 @@ async def process_give_admin(message: Message, state: FSMContext):
         await message.answer(f"<b>✅ @{message.text} теперь админ.</b>", reply_markup=get_admin_keyboard(get_role(message.from_user.id)))
         try: await bot.send_message(target_id, "<b>👑 Тебе выдали админку!</b>")
         except: pass
+        
+        admin_username = f"@{message.from_user.username}" if message.from_user.username else f"ID:{message.from_user.id}"
+        await log_to_owner(f"👑 Админ {admin_username} <b>ВЫДАЛ АДМИНКУ</b> пользователю @{message.text} (ID: <code>{target_id}</code>).")
     else: await message.answer(f"<b>❌ @{message.text} не найден.</b>")
     await state.clear()
 
@@ -401,6 +409,9 @@ async def process_make_deputy(message: Message, state: FSMContext):
         await message.answer(f"<b>⭐ @{message.text} теперь Зам Владельца.</b>", reply_markup=get_admin_keyboard(get_role(message.from_user.id)))
         try: await bot.send_message(target_id, "<b>⭐ Тебя назначили Замом Владельца!</b>")
         except: pass
+        
+        admin_username = f"@{message.from_user.username}" if message.from_user.username else f"ID:{message.from_user.id}"
+        await log_to_owner(f"⭐ Владелец {admin_username} <b>НАЗНАЧИЛ ЗАМА</b>: @{message.text} (ID: <code>{target_id}</code>).")
     else: await message.answer(f"<b>❌ @{message.text} не найден.</b>")
     await state.clear()
 
