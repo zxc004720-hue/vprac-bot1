@@ -129,10 +129,14 @@ class AdminState(StatesGroup):
     waiting_make_deputy = State()
 
 # --- КЛАВИАТУРЫ ---
-def get_reply_main_keyboard(is_admin=False):
-    # Это та самая клавиатура внизу экрана
+def get_start_keyboard():
+    # Клавиатура только с одной кнопкой
+    kb = [[KeyboardButton(text="🚀 НАЧАТЬ")]]
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def get_main_menu_keyboard(is_admin=False):
+    # Клавиатура после нажатия НАЧАТЬ
     kb = [
-        [KeyboardButton(text="🚀 НАЧАТЬ")],
         [KeyboardButton(text="👋 Связь"), KeyboardButton(text="📝 Подача заявки")]
     ]
     if is_admin:
@@ -141,7 +145,6 @@ def get_reply_main_keyboard(is_admin=False):
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True, input_field_placeholder="Выбери действие...")
 
 def get_admin_keyboard(role):
-    # Для админ-панели тоже сделаем нижние кнопки
     kb = [[KeyboardButton(text="👑 Выдать админку")]]
     if role >= 2:
         kb.append([KeyboardButton(text="💀 Забрать админку")])
@@ -155,13 +158,12 @@ def get_admin_keyboard(role):
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     update_username(message.from_user.id, message.from_user.username)
-    role = get_role(message.from_user.id)
     
-    text = f"<b>Привет, {message.from_user.first_name}!</b>\n\n<b>Добро пожаловать в VPRAC. Используй кнопки внизу экрана.</b>"
-    await message.answer(text, reply_markup=get_reply_main_keyboard(role >= 1))
+    text = f"<b>Привет, {message.from_user.first_name}!</b>\n\n<b>Добро пожаловать в VPRAC. Нажми «НАЧАТЬ», чтобы продолжить.</b>"
+    # При заходе показываем ТОЛЬКО кнопку НАЧАТЬ
+    await message.answer(text, reply_markup=get_start_keyboard())
 
 @dp.message(F.text == "🚀 НАЧАТЬ")
-@dp.message(F.text == "⬅️ В главное меню")
 async def show_main_menu(message: Message, state: FSMContext):
     await state.clear()
     status, _, _ = get_user_data(message.from_user.id)
@@ -176,7 +178,21 @@ async def show_main_menu(message: Message, state: FSMContext):
     elif status == 'rejected':
         text += "<b>❌ Твоя заявка отклонена. Можешь попробовать снова.</b>"
 
-    await message.answer(text, reply_markup=get_reply_main_keyboard(role >= 1))
+    # При нажатии НАЧАТЬ показываем остальные кнопки, убирая НАЧАТЬ
+    await message.answer(text, reply_markup=get_main_menu_keyboard(role >= 1))
+
+@dp.message(F.text == "⬅️ В главное меню")
+async def back_to_menu(message: Message, state: FSMContext):
+    await state.clear()
+    role = get_role(message.from_user.id)
+    status, _, _ = get_user_data(message.from_user.id)
+    
+    text = "<b>👋 Главное меню VPRAC</b>\n\n" + CRITERIA_TEXT + "\n"
+    if status == 'pending': text += "<b>⏳ Твоя заявка на рассмотрении. Ожидай.</b>"
+    elif status == 'accepted': text += "<b>✅ Ты принят в VPRAC!</b>"
+    elif status == 'rejected': text += "<b>❌ Твоя заявка отклонена.</b>"
+    
+    await message.answer(text, reply_markup=get_main_menu_keyboard(role >= 1))
 
 # --- АДМИН ПАНЕЛЬ ---
 @dp.message(F.text == "👑 Админ-панель")
@@ -247,7 +263,7 @@ async def process_proof(message: Message, state: FSMContext):
     await state.clear()
     role = get_role(message.from_user.id)
     
-    await message.answer("<b>✅ Заявка отправлена на рассмотрение.</b>", reply_markup=get_reply_main_keyboard(role >= 1))
+    await message.answer("<b>✅ Заявка отправлена на рассмотрение.</b>", reply_markup=get_main_menu_keyboard(role >= 1))
     
     kb = InlineKeyboardBuilder()
     kb.button(text="✅ Принять", callback_data=f"accept_{message.from_user.id}")
@@ -270,7 +286,7 @@ async def process_proof(message: Message, state: FSMContext):
                 await bot.send_message(admin_id, admin_text, reply_markup=kb.as_markup(), disable_web_page_preview=True)
         except: pass
 
-# --- РЕШЕНИЕ ПО ЗАЯВКЕ (ОСТАЕТСЯ INLINE) ---
+# --- РЕШЕНИЕ ПО ЗАЯВКЕ (INLINE) ---
 @dp.callback_query(F.data.startswith('accept_') | F.data.startswith('reject_'))
 async def process_decision(callback: CallbackQuery):
     if get_role(callback.from_user.id) < 1:
@@ -306,7 +322,7 @@ async def process_decision(callback: CallbackQuery):
             
     await callback.answer()
 
-# --- АДМИН-ПАНЕЛЬ (ОБРАБОТЧИКИ ТЕКСТА) ---
+# --- АДМИН-ПАНЕЛЬ (ОБРАБОТЧИКИ КНОПОК) ---
 @dp.message(F.text == "👑 Выдать админку")
 async def msg_btn_give_admin(message: Message, state: FSMContext):
     if get_role(message.from_user.id) < 1: return
@@ -329,7 +345,6 @@ async def msg_btn_take_admin(message: Message):
         await message.answer("<b>❌ Нет других админов.</b>")
         return
 
-    # Тут придется использовать Inline, так как список динамический
     kb = InlineKeyboardBuilder()
     for admin in admins:
         if admin['id'] == MAIN_ADMIN_ID: continue
@@ -396,7 +411,7 @@ async def cmd_cancel(message: Message, state: FSMContext):
     if role >= 1:
         await message.answer("<b>Отменено.</b>", reply_markup=get_admin_keyboard(role))
     else:
-        await message.answer("<b>Отменено.</b>", reply_markup=get_reply_main_keyboard(role >= 1))
+        await message.answer("<b>Отменено.</b>", reply_markup=get_main_menu_keyboard(role >= 1))
 
 async def main():
     logging.basicConfig(level=logging.INFO)
