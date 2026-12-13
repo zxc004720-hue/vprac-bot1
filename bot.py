@@ -43,7 +43,6 @@ def init_db():
                         role INTEGER DEFAULT 0,
                         last_apply_time INTEGER DEFAULT 0
                     )''')
-    # Миграция со старой колонки is_admin на role
     try:
         cursor.execute("ALTER TABLE users ADD COLUMN role INTEGER DEFAULT 0")
         cursor.execute("UPDATE users SET role = 1 WHERE is_admin = 1")
@@ -53,7 +52,6 @@ def init_db():
     conn.commit()
     conn.close()
 
-# Функция получения роли (0 - юзер, 1 - админ, 2 - зам, 3 - владелец)
 def get_role(user_id):
     if user_id == MAIN_ADMIN_ID:
         return 3
@@ -89,7 +87,24 @@ def get_id_by_username(username):
     conn.close()
     return row[0] if row else None
 
-def get_all_admins():
+def get_all_admins_list():
+    conn = sqlite3.connect('vprac.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT id, username, role FROM users WHERE role >= 1')
+    rows = cursor.fetchall()
+    conn.close()
+    
+    admins = []
+    for row in rows:
+        admins.append({'id': row[0], 'username': row[1], 'role': row[2]})
+    
+    # Добавляем главного админа, если его нет в базе
+    if not any(a['id'] == MAIN_ADMIN_ID for a in admins):
+        admins.append({'id': MAIN_ADMIN_ID, 'username': "Главный Владелец", 'role': 3})
+        
+    return admins
+
+def get_all_admins_ids():
     conn = sqlite3.connect('vprac.db')
     cursor = conn.cursor()
     cursor.execute('SELECT id FROM users WHERE role >= 1')
@@ -128,7 +143,6 @@ class UserState(StatesGroup):
 
 class AdminState(StatesGroup):
     waiting_give_admin = State()
-    waiting_take_admin = State()
     waiting_make_deputy = State()
 
 # --- КЛАВИАТУРЫ ---
@@ -143,7 +157,6 @@ def get_admin_keyboard(role):
     kb = InlineKeyboardBuilder()
     kb.button(text="👑 Выдать админку", callback_data="btn_give_admin")
     
-    # Снимать админку и назначать замов может только Владелец (3) и Зам (2)
     if role >= 2:
         kb.button(text="💀 Забрать админку", callback_data="btn_take_admin")
     if role == 3:
@@ -198,7 +211,7 @@ async def cb_contact_admin(callback: CallbackQuery):
         f"<b>👇 Нажми на ссылку ниже, чтобы написать ему в ЛС:</b>\n"
         f"<a href='{user_link}'><b>Написать @{callback.from_user.username}</b></a>"
     )
-    admins = get_all_admins()
+    admins = get_all_admins_ids()
     for admin_id in admins:
         try: await bot.send_message(admin_id, text, disable_web_page_preview=True)
         except: pass
@@ -264,7 +277,7 @@ async def process_proof(message: Message, state: FSMContext):
         f"<b>📋 Доказательства:</b>\n{user_proof}"
     )
     
-    for admin_id in get_all_admins():
+    for admin_id in get_all_admins_ids():
         try:
             if is_photo:
                 await bot.send_photo(admin_id, photo=message.photo[-1].file_id, caption=admin_text, reply_markup=kb.as_markup())
@@ -280,54 +293,90 @@ async def cb_btn_give_admin(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminState.waiting_give_admin)
     await callback.answer()
 
-@dp.callback_query(F.data == "btn_take_admin")
-async def cb_btn_take_admin(callback: CallbackQuery, state: FSMContext):
-    if get_role(callback.from_user.id) < 2: return # Только Владелец и Зам
-    await callback.message.answer("<b>Введи юзернейм для снятия прав (без @):</b>\n<b><i>/cancel для отмены</i></b>")
-    await state.set_state(AdminState.waiting_take_admin)
-    await callback.answer()
-
 @dp.callback_query(F.data == "btn_make_deputy")
 async def cb_btn_make_deputy(callback: CallbackQuery, state: FSMContext):
-    if get_role(callback.from_user.id) < 3: return # Только Владелец
+    if get_role(callback.from_user.id) < 3: return 
     await callback.message.answer("<b>Введи юзернейм для назначения Замом (без @):</b>\n<b><i>/cancel для отмены</i></b>")
     await state.set_state(AdminState.waiting_make_deputy)
     await callback.answer()
 
+# --- СПИСОК АДМИНОВ ДЛЯ СНЯТИЯ ---
+@dp.callback_query(F.data == "btn_take_admin")
+async def cb_btn_take_admin(callback: CallbackQuery):
+    giver_role = get_role(callback.from_user.id)
+    if giver_role < 2: return 
+    
+    admins = get_all_admins_list()
+    
+    # Если есть только владелец (которого нельзя снять), выдаем заглушку
+    if len(admins) == 1 and admins[0]['id'] == MAIN_ADMIN_ID:
+        await callback.message.answer("<b>❌ Нет других админов, у кого можно снять права.</b>")
+        await callback.answer()
+        return
+
+    kb = InlineKeyboardBuilder()
+    for admin in admins:
+        if admin['id'] == MAIN_ADMIN_ID: continue # Владельца не показываем
+        # Владелец видит всех, Зам видит только обычных админов
+        if giver_role == 2 and admin['role'] >= 2: continue 
+        
+        uname = admin['username'] if admin['username'] else f"ID: {admin['id']}"
+        role_prefix = "⭐ " if admin['role'] == 2 else "🛡 "
+        
+        kb.button(text=f"{role_prefix}@{uname}", callback_data=f"revoke_{admin['id']}")
+    
+    kb.button(text="❌ Отмена", callback_data="cancel_revoke")
+    kb.adjust(1)
+    
+    await callback.message.answer("<b>Выбери, у кого забрать админку:</b>", reply_markup=kb.as_markup())
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith('revoke_'))
+async def cb_revoke_admin(callback: CallbackQuery):
+    giver_role = get_role(callback.from_user.id)
+    target_id = int(callback.data.split('_')[1])
+    target_role = get_role(target_id)
+    
+    if target_id == MAIN_ADMIN_ID:
+        await callback.answer("❌ Нельзя забрать у Владельца.", show_alert=True)
+        return
+        
+    if target_role == 2 and giver_role != 3:
+        await callback.answer("❌ Только Владелец может снять Зама.", show_alert=True)
+        return
+        
+    set_role(target_id, 0)
+    
+    # Удаляем кнопку из списка
+    try:
+        await callback.message.delete()
+    except:
+        pass
+        
+    await callback.message.answer(f"<b>✅ У пользователя (ID: <code>{target_id}</code>) забрали права.</b>", reply_markup=get_admin_keyboard(giver_role))
+    
+    try: await bot.send_message(target_id, "<b>❌ Твои права администратора были сняты.</b>")
+    except: pass
+    await callback.answer()
+
+@dp.callback_query(F.data == "cancel_revoke")
+async def cb_cancel_revoke(callback: CallbackQuery):
+    await callback.message.delete()
+    await callback.answer()
+
+# --- ОСТАЛЬНЫЕ ОБРАБОТЧИКИ ---
 @dp.message(AdminState.waiting_give_admin)
 async def process_give_admin(message: Message, state: FSMContext):
     if message.text.startswith('/'): return
     target_id = get_id_by_username(message.text.replace('@', '').strip())
     if target_id:
-        if get_role(target_id) < 1: # Не понижаем замов
+        if get_role(target_id) < 1:
             set_role(target_id, 1)
         await message.answer(f"<b>✅ @{message.text} теперь админ.</b>", reply_markup=get_admin_keyboard(get_role(message.from_user.id)))
         try: await bot.send_message(target_id, "<b>👑 Тебе выдали админку! Жми /admin</b>")
         except: pass
     else:
         await message.answer(f"<b>❌ @{message.text} не найден.</b>", reply_markup=get_admin_keyboard(get_role(message.from_user.id)))
-    await state.clear()
-
-@dp.message(AdminState.waiting_take_admin)
-async def process_take_admin(message: Message, state: FSMContext):
-    if message.text.startswith('/'): return
-    target_id = get_id_by_username(message.text.replace('@', '').strip())
-    giver_role = get_role(message.from_user.id)
-    
-    if target_id:
-        target_role = get_role(target_id)
-        
-        if target_role == 3:
-            await message.answer("<b>❌ Нельзя забрать у Владельца.</b>", reply_markup=get_admin_keyboard(giver_role))
-        elif target_role == 2 and giver_role != 3:
-            await message.answer("<b>❌ Только Владелец может снять Зама.</b>", reply_markup=get_admin_keyboard(giver_role))
-        else:
-            set_role(target_id, 0)
-            await message.answer(f"<b>✅ У @{message.text} забрали права.</b>", reply_markup=get_admin_keyboard(giver_role))
-            try: await bot.send_message(target_id, "<b>❌ Твои права сняты.</b>")
-            except: pass
-    else:
-        await message.answer(f"<b>❌ @{message.text} не найден.</b>", reply_markup=get_admin_keyboard(giver_role))
     await state.clear()
 
 @dp.message(AdminState.waiting_make_deputy)
@@ -337,7 +386,7 @@ async def process_make_deputy(message: Message, state: FSMContext):
     if target_id:
         set_role(target_id, 2)
         await message.answer(f"<b>⭐ @{message.text} теперь Зам. Владельца.</b>", reply_markup=get_admin_keyboard(get_role(message.from_user.id)))
-        try: await bot.send_message(target_id, "<b>⭐ Тебя назначили Замом Владельца! Теперь ты можешь снимать админку.</b>")
+        try: await bot.send_message(target_id, "<b>⭐ Тебя назначили Замом Владельца!</b>")
         except: pass
     else:
         await message.answer(f"<b>❌ @{message.text} не найден.</b>", reply_markup=get_admin_keyboard(get_role(message.from_user.id)))
