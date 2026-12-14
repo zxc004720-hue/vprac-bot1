@@ -165,6 +165,9 @@ class UserState(StatesGroup):
 class AdminState(StatesGroup):
     waiting_give_admin = State()
     waiting_make_deputy = State()
+    waiting_bot_name = State()
+    waiting_bot_desc = State()
+    waiting_bot_short_desc = State()
 
 # --- КЛАВИАТУРЫ ---
 def get_main_menu_keyboard(is_admin=False):
@@ -181,7 +184,17 @@ def get_admin_keyboard(role):
         kb.append([KeyboardButton(text="💀 Забрать админку")])
     if role == 3:
         kb.append([KeyboardButton(text="⭐ Назначить Зама")])
+        kb.append([KeyboardButton(text="⚙️ Настройки бота")])
     kb.append([KeyboardButton(text="⬅️ В главное меню")])
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def get_bot_settings_keyboard():
+    kb = [
+        [KeyboardButton(text="📝 Изменить имя")],
+        [KeyboardButton(text="📄 Изменить описание")],
+        [KeyboardButton(text="📑 Изменить краткое описание")],
+        [KeyboardButton(text="⬅️ Назад в админ-панель")]
+    ]
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 # --- КОМАНДЫ ---
@@ -227,6 +240,68 @@ async def cmd_admin(message: Message):
         await message.answer("<b>❌ У тебя нет доступа.</b>")
         return
     await message.answer("<b>👑 Админ-панель VPRAC</b>\n<b>Выбери действие на клавиатуре:</b>", reply_markup=get_admin_keyboard(role))
+
+# --- НАСТРОЙКИ БОТА (ТОЛЬКО ДЛЯ ВЛАДЕЛЬЦЕВ) ---
+@dp.message(F.text == "⚙️ Настройки бота")
+async def bot_settings(message: Message):
+    if message.from_user.id not in OWNER_IDS: return
+    await message.answer("<b>⚙️ Настройки бота</b>\n\n<i>⚠️ Сменить аватарку можно только через @BotFather. API Телеграма это запрещает.</i>", reply_markup=get_bot_settings_keyboard())
+
+@dp.message(F.text == "⬅️ Назад в админ-панель")
+async def back_to_admin(message: Message):
+    role = get_role(message.from_user.id)
+    await message.answer("<b>👑 Админ-панель VPRAC</b>", reply_markup=get_admin_keyboard(role))
+
+@dp.message(F.text == "📝 Изменить имя")
+async def ask_bot_name(message: Message, state: FSMContext):
+    if message.from_user.id not in OWNER_IDS: return
+    await message.answer("<b>Введи новое имя для бота:</b>\n<i>(Можно отменить /cancel)</i>")
+    await state.set_state(AdminState.waiting_bot_name)
+
+@dp.message(AdminState.waiting_bot_name)
+async def set_bot_name(message: Message, state: FSMContext):
+    if message.text.startswith('/'): return
+    try:
+        await bot.set_my_name(name=message.text)
+        await message.answer(f"<b>✅ Имя бота изменено на:</b> {message.text}", reply_markup=get_bot_settings_keyboard())
+        await log_to_owner(f"⚙️ Владелец @{message.from_user.username} изменил имя бота на '{message.text}'.")
+    except Exception as e:
+        await message.answer(f"<b>❌ Ошибка (Телеграм разрешает менять имя раз в сутки):</b>\n{e}")
+    await state.clear()
+
+@dp.message(F.text == "📄 Изменить описание")
+async def ask_bot_desc(message: Message, state: FSMContext):
+    if message.from_user.id not in OWNER_IDS: return
+    await message.answer("<b>Введи новое описание для бота:</b>\n<i>(Можно отменить /cancel)</i>")
+    await state.set_state(AdminState.waiting_bot_desc)
+
+@dp.message(AdminState.waiting_bot_desc)
+async def set_bot_desc(message: Message, state: FSMContext):
+    if message.text.startswith('/'): return
+    try:
+        await bot.set_my_description(description=message.text)
+        await message.answer(f"<b>✅ Описание бота изменено!</b>", reply_markup=get_bot_settings_keyboard())
+        await log_to_owner(f"⚙️ Владелец @{message.from_user.username} изменил описание бота.")
+    except Exception as e:
+        await message.answer(f"<b>❌ Ошибка:</b>\n{e}")
+    await state.clear()
+
+@dp.message(F.text == "📑 Изменить краткое описание")
+async def ask_bot_short_desc(message: Message, state: FSMContext):
+    if message.from_user.id not in OWNER_IDS: return
+    await message.answer("<b>Введи новое краткое описание (до 120 символов):</b>\n<i>(Можно отменить /cancel)</i>")
+    await state.set_state(AdminState.waiting_bot_short_desc)
+
+@dp.message(AdminState.waiting_bot_short_desc)
+async def set_bot_short_desc(message: Message, state: FSMContext):
+    if message.text.startswith('/'): return
+    try:
+        await bot.set_my_short_description(short_description=message.text)
+        await message.answer(f"<b>✅ Краткое описание изменено!</b>", reply_markup=get_bot_settings_keyboard())
+        await log_to_owner(f"⚙️ Владелец @{message.from_user.username} изменил краткое описание бота.")
+    except Exception as e:
+        await message.answer(f"<b>❌ Ошибка:</b>\n{e}")
+    await state.clear()
 
 # --- ПОЛЬЗОВАТЕЛЬСКИЕ ДЕЙСТВИЯ ---
 @dp.message(F.text == "👋 Связь")
@@ -389,7 +464,7 @@ async def msg_btn_take_admin(message: Message):
     if giver_role < 2: return 
     
     admins = get_all_admins_list()
-    if len(admins) <= len(OWNER_IDS): # Если только владельцы
+    if len(admins) <= len(OWNER_IDS):
         await message.answer("<b>❌ Нет других админов.</b>")
         return
 
