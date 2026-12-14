@@ -43,7 +43,6 @@ def init_db():
                         role INTEGER DEFAULT 0,
                         last_apply_time INTEGER DEFAULT 0
                     )''')
-    # Таблица для хранения ID сообщений с заявками у каждого админа
     cursor.execute('''CREATE TABLE IF NOT EXISTS app_msgs (
                         app_id INTEGER,
                         admin_id INTEGER,
@@ -230,9 +229,10 @@ async def cmd_admin(message: Message):
 @dp.message(F.text == "👋 Связь")
 async def msg_contact_admin(message: Message):
     user_link = f"tg://user?id={message.from_user.id}"
+    display_name = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
     text = (
         f"<b>📩 Запрос на связь!</b>\n\n"
-        f"<b>👤 @{message.from_user.username} (ID: </b><code>{message.from_user.id}</code><b>)</b>\n"
+        f"<b>👤 {display_name} (ID: </b><code>{message.from_user.id}</code><b>)</b>\n"
         f"<a href='{user_link}'><b>Написать в ЛС</b></a>"
     )
     for admin_id in get_all_admins_ids():
@@ -293,10 +293,12 @@ async def process_proof(message: Message, state: FSMContext):
     kb.button(text="❌ Отклонить", callback_data=f"reject_{message.from_user.id}")
     kb.adjust(2)
     
+    display_name = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
     user_link = f"tg://user?id={message.from_user.id}"
+    
     admin_text = (
         f"<b>🔔 Новая заявка!</b>\n\n"
-        f"<b>👤 @{message.from_user.username} (ID: </b><code>{message.from_user.id}</code><b>)</b>\n"
+        f"<b>👤 {display_name} (ID: </b><code>{message.from_user.id}</code><b>)</b>\n"
         f"<a href='{user_link}'><b>Написать в ЛС</b></a>\n\n"
         f"<b>📋 Доказательства:</b>\n{user_proof}"
     )
@@ -307,11 +309,10 @@ async def process_proof(message: Message, state: FSMContext):
                 msg = await bot.send_photo(admin_id, photo=message.photo[-1].file_id, caption=admin_text, reply_markup=kb.as_markup())
             else:
                 msg = await bot.send_message(admin_id, admin_text, reply_markup=kb.as_markup(), disable_web_page_preview=True)
-            # Сохраняем ID сообщения для каждого админа
             save_app_msg(message.from_user.id, admin_id, msg.message_id)
         except: pass
 
-# --- РЕШЕНИЕ ПО ЗАЯВКЕ (INLINE) ---
+# --- РЕШЕНИЕ ПО ЗАЯВКЕ ---
 @dp.callback_query(F.data.startswith('accept_') | F.data.startswith('reject_'))
 async def process_decision(callback: CallbackQuery):
     if get_role(callback.from_user.id) < 1:
@@ -320,25 +321,29 @@ async def process_decision(callback: CallbackQuery):
         
     action, user_id = callback.data.split('_')
     user_id = int(user_id)
+    
     _, _, target_username = get_user_data(user_id)
+    if not target_username or target_username == 'None':
+        target_name = f"ID: {user_id}"
+    else:
+        target_name = f"@{target_username}"
+        
     admin_username = f"@{callback.from_user.username}" if callback.from_user.username else f"ID:{callback.from_user.id}"
     
     if action == 'accept':
         update_status(user_id, 'accepted')
         action_text = "✅ <b>ПРИНЯТА</b>"
         user_text = "<b>🎉 Твоя заявка одобрена!</b>\n<b>Ожидай админа. А пока изучи правила:</b>\nhttps://vpracgta.com/rules"
-        log_text = f"👑 Админ {admin_username} <b>ПРИНЯЛ</b> заявку от @{target_username} (ID: <code>{user_id}</code>)."
+        log_text = f"👑 Админ {admin_username} <b>ПРИНЯЛ</b> заявку от {target_name} (ID: <code>{user_id}</code>)."
     else:
         update_status(user_id, 'rejected')
         action_text = "❌ <b>ОТКЛОНЕНА</b>"
         user_text = "<b>😔 Твоя заявка отклонена.</b>\n<b>Ты сможешь подать новую через минуту.</b>"
-        log_text = f"💀 Админ {admin_username} <b>ОТКЛОНИЛ</b> заявку от @{target_username} (ID: <code>{user_id}</code>)."
+        log_text = f"💀 Админ {admin_username} <b>ОТКЛОНИЛ</b> заявку от {target_name} (ID: <code>{user_id}</code>)."
     
-    # Получаем все сообщения с этой заявкой
     msgs = get_app_msgs(user_id)
     for admin_id, msg_id in msgs:
         if admin_id == callback.from_user.id:
-            # У того, кто нажал, оставляем и меняем текст на "Вы"
             new_text = (callback.message.caption or callback.message.text) + f"\n\n{action_text} <b>(Вы)</b>"
             try:
                 if callback.message.photo:
@@ -347,23 +352,18 @@ async def process_decision(callback: CallbackQuery):
                     await bot.edit_message_text(chat_id=admin_id, message_id=msg_id, text=new_text, reply_markup=None)
             except: pass
         else:
-            # У остальных админов удаляем сообщение нахуй
-            try:
-                await bot.delete_message(chat_id=admin_id, message_id=msg_id)
+            try: await bot.delete_message(chat_id=admin_id, message_id=msg_id)
             except: pass
             
-    # Чистим базу от старых ID
     delete_app_msgs(user_id)
         
     try: await bot.send_message(user_id, user_text, disable_web_page_preview=True)
     except: pass
     
-    # ЛОГ ВЛАДЕЛЬЦУ
     await log_to_owner(log_text)
-    
     await callback.answer("✅ Заявка обработана.")
 
-# --- АДМИН-ПАНЕЛЬ (ОБРАБОТЧИКИ КНОПОК) ---
+# --- АДМИН-ПАНЕЛЬ ---
 @dp.message(F.text == "👑 Выдать админку")
 async def msg_btn_give_admin(message: Message, state: FSMContext):
     if get_role(message.from_user.id) < 1: return
@@ -418,7 +418,6 @@ async def cb_revoke_admin(callback: CallbackQuery):
     
     admin_username = f"@{callback.from_user.username}" if callback.from_user.username else f"ID:{callback.from_user.id}"
     await log_to_owner(f"💀 Админ {admin_username} <b>СНЯЛ АДМИНКУ</b> с пользователя ID: <code>{target_id}</code>.")
-    
     await callback.answer()
 
 @dp.callback_query(F.data == "cancel_revoke")
