@@ -39,6 +39,7 @@ def init_db():
     cursor.execute('''CREATE TABLE IF NOT EXISTS users (
                         id INTEGER PRIMARY KEY,
                         username TEXT,
+                        first_name TEXT,
                         status TEXT DEFAULT 'none',
                         role INTEGER DEFAULT 0,
                         last_apply_time INTEGER DEFAULT 0
@@ -51,6 +52,7 @@ def init_db():
                     )''')
     try:
         cursor.execute("ALTER TABLE users ADD COLUMN role INTEGER DEFAULT 0")
+        cursor.execute("ALTER TABLE users ADD COLUMN first_name TEXT")
     except sqlite3.OperationalError:
         pass 
     conn.commit()
@@ -88,22 +90,21 @@ def get_role(user_id):
     conn.close()
     return row[0] if row else 0
 
-def update_username(user_id, username):
-    if not username: return
+def update_user_info(user_id, username, first_name):
     conn = sqlite3.connect('vprac.db')
     cursor = conn.cursor()
     cursor.execute('INSERT OR IGNORE INTO users (id) VALUES (?)', (user_id,))
-    cursor.execute('UPDATE users SET username = ? WHERE id = ?', (username, user_id))
+    cursor.execute('UPDATE users SET username = ?, first_name = ? WHERE id = ?', (username, first_name, user_id))
     conn.commit()
     conn.close()
 
 def get_user_data(user_id):
     conn = sqlite3.connect('vprac.db')
     cursor = conn.cursor()
-    cursor.execute('SELECT status, last_apply_time, username FROM users WHERE id = ?', (user_id,))
+    cursor.execute('SELECT status, last_apply_time, username, first_name FROM users WHERE id = ?', (user_id,))
     row = cursor.fetchone()
     conn.close()
-    return row if row else ('none', 0, 'unknown')
+    return row if row else ('none', 0, 'unknown', 'unknown')
 
 def get_id_by_username(username):
     conn = sqlite3.connect('vprac.db')
@@ -116,12 +117,12 @@ def get_id_by_username(username):
 def get_all_admins_list():
     conn = sqlite3.connect('vprac.db')
     cursor = conn.cursor()
-    cursor.execute('SELECT id, username, role FROM users WHERE role >= 1')
+    cursor.execute('SELECT id, username, first_name, role FROM users WHERE role >= 1')
     rows = cursor.fetchall()
     conn.close()
-    admins = [{'id': r[0], 'username': r[1], 'role': r[2]} for r in rows]
+    admins = [{'id': r[0], 'username': r[1], 'first_name': r[2], 'role': r[3]} for r in rows]
     if not any(a['id'] == MAIN_ADMIN_ID for a in admins):
-        admins.append({'id': MAIN_ADMIN_ID, 'username': "Владелец", 'role': 3})
+        admins.append({'id': MAIN_ADMIN_ID, 'username': "owner", 'first_name': "Владелец", 'role': 3})
     return admins
 
 def get_all_admins_ids():
@@ -185,8 +186,8 @@ def get_admin_keyboard(role):
 @dp.message(Command("start"))
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
-    update_username(message.from_user.id, message.from_user.username)
-    status, _, _ = get_user_data(message.from_user.id)
+    update_user_info(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    status, _, _, _ = get_user_data(message.from_user.id)
     role = get_role(message.from_user.id)
     
     text = f"<b>Привет, {message.from_user.first_name}!</b>\n\n<b>👋 Главное меню VPRAC</b>\n\n" + CRITERIA_TEXT + "\n"
@@ -206,7 +207,7 @@ async def cmd_start(message: Message, state: FSMContext):
 async def back_to_menu(message: Message, state: FSMContext):
     await state.clear()
     role = get_role(message.from_user.id)
-    status, _, _ = get_user_data(message.from_user.id)
+    status, _, _, _ = get_user_data(message.from_user.id)
     
     text = "<b>👋 Главное меню VPRAC</b>\n\n" + CRITERIA_TEXT + "\n"
     if status == 'pending': text += "<b>⏳ Твоя заявка на рассмотрении. Ожидай.</b>"
@@ -242,7 +243,7 @@ async def msg_contact_admin(message: Message):
 
 @dp.message(F.text == "📝 Подача заявки")
 async def msg_start_apply(message: Message, state: FSMContext):
-    status, last_apply, _ = get_user_data(message.from_user.id)
+    status, last_apply, _, _ = get_user_data(message.from_user.id)
     if status in ['pending', 'accepted']:
         await message.answer("Ты уже подал заявку или уже принят.")
         return
@@ -283,6 +284,7 @@ async def process_proof(message: Message, state: FSMContext):
         return
 
     update_status(message.from_user.id, 'pending')
+    update_user_info(message.from_user.id, message.from_user.username, message.from_user.first_name)
     await state.clear()
     role = get_role(message.from_user.id)
     
@@ -322,13 +324,17 @@ async def process_decision(callback: CallbackQuery):
     action, user_id = callback.data.split('_')
     user_id = int(user_id)
     
-    _, _, target_username = get_user_data(user_id)
-    if not target_username or target_username == 'None':
-        target_name = f"ID: {user_id}"
-    else:
+    _, _, target_username, target_first_name = get_user_data(user_id)
+    
+    # Формируем красивое имя
+    if target_username and target_username != 'None':
         target_name = f"@{target_username}"
+    elif target_first_name and target_first_name != 'unknown':
+        target_name = target_first_name
+    else:
+        target_name = "Скрытый профиль"
         
-    admin_username = f"@{callback.from_user.username}" if callback.from_user.username else f"ID:{callback.from_user.id}"
+    admin_username = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.first_name
     
     if action == 'accept':
         update_status(user_id, 'accepted')
@@ -391,9 +397,9 @@ async def msg_btn_take_admin(message: Message):
         if admin['id'] == MAIN_ADMIN_ID: continue
         if giver_role == 2 and admin['role'] >= 2: continue 
         
-        uname = admin['username'] if admin['username'] else f"ID: {admin['id']}"
+        uname = f"@{admin['username']}" if admin['username'] else admin['first_name']
         role_prefix = "⭐ " if admin['role'] == 2 else "🛡 "
-        kb.button(text=f"{role_prefix}@{uname}", callback_data=f"revoke_{admin['id']}")
+        kb.button(text=f"{role_prefix}{uname}", callback_data=f"revoke_{admin['id']}")
     
     kb.button(text="❌ Отмена", callback_data="cancel_revoke")
     kb.adjust(1)
@@ -416,7 +422,7 @@ async def cb_revoke_admin(callback: CallbackQuery):
     try: await bot.send_message(target_id, "<b>❌ Твои права сняты.</b>")
     except: pass
     
-    admin_username = f"@{callback.from_user.username}" if callback.from_user.username else f"ID:{callback.from_user.id}"
+    admin_username = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.first_name
     await log_to_owner(f"💀 Админ {admin_username} <b>СНЯЛ АДМИНКУ</b> с пользователя ID: <code>{target_id}</code>.")
     await callback.answer()
 
@@ -435,7 +441,7 @@ async def process_give_admin(message: Message, state: FSMContext):
         try: await bot.send_message(target_id, "<b>👑 Тебе выдали админку!</b>")
         except: pass
         
-        admin_username = f"@{message.from_user.username}" if message.from_user.username else f"ID:{message.from_user.id}"
+        admin_username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
         await log_to_owner(f"👑 Админ {admin_username} <b>ВЫДАЛ АДМИНКУ</b> пользователю @{message.text} (ID: <code>{target_id}</code>).")
     else: await message.answer(f"<b>❌ @{message.text} не найден.</b>")
     await state.clear()
@@ -450,7 +456,7 @@ async def process_make_deputy(message: Message, state: FSMContext):
         try: await bot.send_message(target_id, "<b>⭐ Тебя назначили Замом Владельца!</b>")
         except: pass
         
-        admin_username = f"@{message.from_user.username}" if message.from_user.username else f"ID:{message.from_user.id}"
+        admin_username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
         await log_to_owner(f"⭐ Владелец {admin_username} <b>НАЗНАЧИЛ ЗАМА</b>: @{message.text} (ID: <code>{target_id}</code>).")
     else: await message.answer(f"<b>❌ @{message.text} не найден.</b>")
     await state.clear()
