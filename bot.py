@@ -14,7 +14,7 @@ from aiogram.client.default import DefaultBotProperties
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = "9100541771:AAEjA6iWD1yQ46QtV6dJpBk8P2-D5dxtY-c"
-MAIN_ADMIN_ID = 8616819410 
+OWNER_IDS = [8616819410, 5003432947] # ТЫ И НОВЫЙ ВЛАДЕЛЕЦ
 
 BAD_WORDS = [
     "хуй", "хуе", "хуи", "пизд", "бля", "ебан", "ебат", "ебал", 
@@ -81,7 +81,7 @@ def delete_app_msgs(app_id):
     conn.close()
 
 def get_role(user_id):
-    if user_id == MAIN_ADMIN_ID:
+    if user_id in OWNER_IDS:
         return 3
     conn = sqlite3.connect('vprac.db')
     cursor = conn.cursor()
@@ -121,8 +121,9 @@ def get_all_admins_list():
     rows = cursor.fetchall()
     conn.close()
     admins = [{'id': r[0], 'username': r[1], 'first_name': r[2], 'role': r[3]} for r in rows]
-    if not any(a['id'] == MAIN_ADMIN_ID for a in admins):
-        admins.append({'id': MAIN_ADMIN_ID, 'username': "owner", 'first_name': "Владелец", 'role': 3})
+    for owner_id in OWNER_IDS:
+        if not any(a['id'] == owner_id for a in admins):
+            admins.append({'id': owner_id, 'username': "owner", 'first_name': "Владелец", 'role': 3})
     return admins
 
 def get_all_admins_ids():
@@ -149,12 +150,13 @@ def set_role(user_id, role):
     conn.commit()
     conn.close()
 
-# --- ЛОГИРОВАНИЕ ВЛАДЕЛЬЦУ ---
+# --- ЛОГИРОВАНИЕ ВЛАДЕЛЬЦАМ ---
 async def log_to_owner(action_text):
-    try:
-        await bot.send_message(MAIN_ADMIN_ID, f"<b>🕵️ ЛОГ ДЕЙСТВИЙ:</b>\n\n{action_text}")
-    except Exception:
-        pass
+    for owner_id in OWNER_IDS:
+        try:
+            await bot.send_message(owner_id, f"<b>🕵️ ЛОГ ДЕЙСТВИЙ:</b>\n\n{action_text}")
+        except Exception:
+            pass
 
 # --- СОСТОЯНИЯ (FSM) ---
 class UserState(StatesGroup):
@@ -326,7 +328,6 @@ async def process_decision(callback: CallbackQuery):
     
     _, _, target_username, target_first_name = get_user_data(user_id)
     
-    # Формируем красивое имя
     if target_username and target_username != 'None':
         target_name = f"@{target_username}"
     elif target_first_name and target_first_name != 'unknown':
@@ -388,13 +389,13 @@ async def msg_btn_take_admin(message: Message):
     if giver_role < 2: return 
     
     admins = get_all_admins_list()
-    if len(admins) == 1 and admins[0]['id'] == MAIN_ADMIN_ID:
+    if len(admins) <= len(OWNER_IDS): # Если только владельцы
         await message.answer("<b>❌ Нет других админов.</b>")
         return
 
     kb = InlineKeyboardBuilder()
     for admin in admins:
-        if admin['id'] == MAIN_ADMIN_ID: continue
+        if admin['id'] in OWNER_IDS: continue
         if giver_role == 2 and admin['role'] >= 2: continue 
         
         uname = f"@{admin['username']}" if admin['username'] else admin['first_name']
@@ -410,7 +411,7 @@ async def cb_revoke_admin(callback: CallbackQuery):
     giver_role = get_role(callback.from_user.id)
     target_id = int(callback.data.split('_')[1])
     
-    if target_id == MAIN_ADMIN_ID or (get_role(target_id) == 2 and giver_role != 3):
+    if target_id in OWNER_IDS or (get_role(target_id) == 2 and giver_role != 3):
         await callback.answer("❌ Нельзя забрать.", show_alert=True)
         return
         
