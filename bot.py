@@ -43,10 +43,39 @@ def init_db():
                         role INTEGER DEFAULT 0,
                         last_apply_time INTEGER DEFAULT 0
                     )''')
+    # Таблица для хранения ID сообщений с заявками у каждого админа
+    cursor.execute('''CREATE TABLE IF NOT EXISTS app_msgs (
+                        app_id INTEGER,
+                        admin_id INTEGER,
+                        msg_id INTEGER,
+                        PRIMARY KEY (app_id, admin_id)
+                    )''')
     try:
         cursor.execute("ALTER TABLE users ADD COLUMN role INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass 
+    conn.commit()
+    conn.close()
+
+def save_app_msg(app_id, admin_id, msg_id):
+    conn = sqlite3.connect('vprac.db')
+    cursor = conn.cursor()
+    cursor.execute('INSERT OR REPLACE INTO app_msgs (app_id, admin_id, msg_id) VALUES (?, ?, ?)', (app_id, admin_id, msg_id))
+    conn.commit()
+    conn.close()
+
+def get_app_msgs(app_id):
+    conn = sqlite3.connect('vprac.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT admin_id, msg_id FROM app_msgs WHERE app_id = ?', (app_id,))
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+def delete_app_msgs(app_id):
+    conn = sqlite3.connect('vprac.db')
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM app_msgs WHERE app_id = ?', (app_id,))
     conn.commit()
     conn.close()
 
@@ -125,7 +154,7 @@ async def log_to_owner(action_text):
     try:
         await bot.send_message(MAIN_ADMIN_ID, f"<b>🕵️ ЛОГ ДЕЙСТВИЙ:</b>\n\n{action_text}")
     except Exception:
-        pass # Если владелец заблокировал бота, чтобы не крашило
+        pass
 
 # --- СОСТОЯНИЯ (FSM) ---
 class UserState(StatesGroup):
@@ -275,9 +304,11 @@ async def process_proof(message: Message, state: FSMContext):
     for admin_id in get_all_admins_ids():
         try:
             if is_photo:
-                await bot.send_photo(admin_id, photo=message.photo[-1].file_id, caption=admin_text, reply_markup=kb.as_markup())
+                msg = await bot.send_photo(admin_id, photo=message.photo[-1].file_id, caption=admin_text, reply_markup=kb.as_markup())
             else:
-                await bot.send_message(admin_id, admin_text, reply_markup=kb.as_markup(), disable_web_page_preview=True)
+                msg = await bot.send_message(admin_id, admin_text, reply_markup=kb.as_markup(), disable_web_page_preview=True)
+            # Сохраняем ID сообщения для каждого админа
+            save_app_msg(message.from_user.id, admin_id, msg.message_id)
         except: pass
 
 # --- РЕШЕНИЕ ПО ЗАЯВКЕ (INLINE) ---
@@ -303,10 +334,26 @@ async def process_decision(callback: CallbackQuery):
         user_text = "<b>😔 Твоя заявка отклонена.</b>\n<b>Ты сможешь подать новую через минуту.</b>"
         log_text = f"💀 Админ {admin_username} <b>ОТКЛОНИЛ</b> заявку от @{target_username} (ID: <code>{user_id}</code>)."
     
-    if callback.message.photo:
-        await callback.message.edit_caption(caption=callback.message.caption + f"\n\n{action_text} <b>(@{callback.from_user.username})</b>")
-    else:
-        await callback.message.edit_text(callback.message.text + f"\n\n{action_text} <b>(@{callback.from_user.username})</b>")
+    # Получаем все сообщения с этой заявкой
+    msgs = get_app_msgs(user_id)
+    for admin_id, msg_id in msgs:
+        if admin_id == callback.from_user.id:
+            # У того, кто нажал, оставляем и меняем текст на "Вы"
+            new_text = (callback.message.caption or callback.message.text) + f"\n\n{action_text} <b>(Вы)</b>"
+            try:
+                if callback.message.photo:
+                    await bot.edit_message_caption(chat_id=admin_id, message_id=msg_id, caption=new_text, reply_markup=None)
+                else:
+                    await bot.edit_message_text(chat_id=admin_id, message_id=msg_id, text=new_text, reply_markup=None)
+            except: pass
+        else:
+            # У остальных админов удаляем сообщение нахуй
+            try:
+                await bot.delete_message(chat_id=admin_id, message_id=msg_id)
+            except: pass
+            
+    # Чистим базу от старых ID
+    delete_app_msgs(user_id)
         
     try: await bot.send_message(user_id, user_text, disable_web_page_preview=True)
     except: pass
@@ -314,13 +361,7 @@ async def process_decision(callback: CallbackQuery):
     # ЛОГ ВЛАДЕЛЬЦУ
     await log_to_owner(log_text)
     
-    notify_text = f"<b>📢 Обновление!</b>\n<b>Админ @{callback.from_user.username} {action_text} заявку от @{target_username}</b>"
-    for admin_id in get_all_admins_ids():
-        if admin_id != callback.from_user.id and admin_id != MAIN_ADMIN_ID:
-            try: await bot.send_message(admin_id, notify_text)
-            except: pass
-            
-    await callback.answer()
+    await callback.answer("✅ Заявка обработана.")
 
 # --- АДМИН-ПАНЕЛЬ (ОБРАБОТЧИКИ КНОПОК) ---
 @dp.message(F.text == "👑 Выдать админку")
